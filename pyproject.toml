@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "citric-mycel-acc"
+version = "1.0.0"
+description = "Submerged aerated citric acid saccharified broth mycelial dry-weight micro-batch gradient accumulation and batch-invariant checkpoint engine"
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

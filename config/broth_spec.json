@@ -1,0 +1,21 @@
+{
+  "formula_version": "citric-f2026.1",
+  "feature_order": [
+    "residual_sugar_g_l",
+    "aeration_vvm",
+    "agitation_kw_m3",
+    "dissolved_o2_pct",
+    "broth_ph"
+  ],
+  "missing_sentinels": [-999.0, -9999.0, -1e9],
+  "default_window_hours": {
+    "start_offset_s": 0,
+    "end_offset_s": 172800
+  },
+  "default_microbatch_size": 8,
+  "ridge_lambda": 0.01,
+  "learning_rate": 0.08,
+  "momentum_beta": 0.65,
+  "grad_clip_norm": 12.0,
+  "precision_digits": 50
+}

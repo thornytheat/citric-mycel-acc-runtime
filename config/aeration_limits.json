@@ -1,0 +1,26 @@
+{
+  "rule_version": "guard-v1",
+  "physical_bounds": {
+    "residual_sugar_g_l": [0.0, 420.0],
+    "aeration_vvm": [0.05, 3.5],
+    "agitation_kw_m3": [0.1, 15.0],
+    "dissolved_o2_pct": [1.0, 120.0],
+    "broth_ph": [1.5, 6.8],
+    "dry_biomass_g_l": [0.0, 85.0]
+  },
+  "contamination_triggers": {
+    "ph_floor_with_low_o2": 2.0,
+    "low_o2_pct_threshold": 6.0,
+    "high_sugar_g_l_threshold": 210.0,
+    "probe_drift_o2_spike": 105.0,
+    "downweight_factor": 0.05
+  },
+  "high_sugar_tail_policy": {
+    "min_sugar_g_l": 180.0,
+    "max_sugar_g_l": 360.0,
+    "min_o2_pct": 18.0,
+    "min_agitation_kw_m3": 1.8,
+    "min_dry_biomass_g_l": 24.0,
+    "preserved_weight_floor": 0.75
+  }
+}

@@ -1,0 +1,15 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "18553:8080"
+    environment:
+      PYTHONPATH: /app/src
+      CITRIC_DB_PATH: /app/data/ferment.sqlite3
+    volumes:
+      - citric_data:/app/data
+
+volumes:
+  citric_data:
