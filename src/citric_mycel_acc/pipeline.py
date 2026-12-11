@@ -85,10 +85,70 @@ class CitricAlignmentPipeline:
         self._reconcile = YieldReconcileService(precision_digits=self._precision)
         self._lock = threading.RLock()
 
-        latest = self._store.latest_checkpoint()
-        initial_state = latest.model_state if latest is not None else BiomassModelState.initial(self._default_formula, 5)
+        # The active recipe generation is the formula of the newest genuine alignment
+        # checkpoint. A retraction of an older recipe's shard publishes a rollback
+        # checkpoint tagged with that old formula; it must not become the boot state or
+        # move the live recipe pointer after a restart.
+        latest_alignment = self._store.latest_alignment_checkpoint()
+        boot_formula = latest_alignment.formula_version if latest_alignment is not None else self._default_formula
+        latest = self._store.latest_checkpoint(formula_version=boot_formula)
+        initial_state = latest.model_state if latest is not None else BiomassModelState.initial(boot_formula, 5)
         self._stepper = BiomassStepService(initial_state.formula_version, len(initial_state.weights), self._opt_config, initial_state)
         self._recipes: dict[str, ScalerRecipe] = {}
+
+    def _rebuild_formula_state(
+        self,
+        formula_version: str,
+        exclude_shard_id: str | Sequence[str] | None = None,
+    ) -> tuple[BiomassModelState, int]:
+        """Replay every still-active ledger batch of one formula in commit order.
+
+        Each originating batch is replayed as a single optimizer commit over all of its
+        active tower shards, exactly mirroring one ``align_batch`` call. The result is the
+        state a pipeline would have reached if the retracted shard(s)/batch had never been
+        entered. Returns ``(rebuilt_state, replayed_batch_count)``.
+        """
+        if exclude_shard_id is None:
+            excluded: frozenset[str] = frozenset()
+        elif isinstance(exclude_shard_id, str):
+            excluded = frozenset((exclude_shard_id,))
+        else:
+            excluded = frozenset(exclude_shard_id)
+        groups = self._store.list_active_shard_groups(formula_version=formula_version)
+        dim = len(self._stepper.state.weights)
+        for _batch_id, entries in groups:
+            for entry in entries:
+                dim = int(entry.shard_payload.get("feature_dim", dim))
+                break
+            break
+        # Preserve the recipe-generation switch counter recorded by the formula's
+        # most recent checkpoint; optimizer math itself starts from zero weights/momentum
+        # because a formula generation always begins with a hard reset.
+        seed_switches = 0
+        latest_for_formula = self._store.latest_checkpoint(formula_version=formula_version)
+        if latest_for_formula is not None:
+            seed_switches = int(latest_for_formula.model_state.version_switches)
+        zero_weights = tuple(0.0 for _ in range(dim))
+        seed_state = BiomassModelState(
+            formula_version, zero_weights, 0.0, zero_weights, 0.0, 0, seed_switches
+        )
+        rebuilder = BiomassStepService(formula_version, dim, self._opt_config, seed_state)
+        replayed_batches = 0
+        for batch_id, entries in groups:
+            batch_shards: list[TowerMomentShard] = []
+            for entry in entries:
+                if entry.shard_id in excluded:
+                    continue
+                shard = TowerMomentShard.from_dict(entry.shard_payload)
+                if not shard.is_empty():
+                    batch_shards.append(shard)
+            if not batch_shards:
+                continue
+            for shard in batch_shards:
+                rebuilder.accumulate_shard(shard)
+            rebuilder.commit_step(expected_formula_version=formula_version)
+            replayed_batches += 1
+        return rebuilder.state, replayed_batches
 
     @staticmethod
     def _load_json_if_exists(path: Path) -> dict[str, Any]:
@@ -205,27 +265,80 @@ class CitricAlignmentPipeline:
             target = self._store.get_shard(shard_id)
             if target is None:
                 raise KeyError(f"Unknown shard_id: {shard_id}")
-            formula = target.formula_version
-            remaining = [
-                TowerMomentShard.from_dict(entry.shard_payload)
-                for entry in self._store.list_active_shards(formula_version=formula)
-                if entry.shard_id != shard_id
-            ]
-            dim = len(self._stepper.state.weights)
-            rebuilder = BiomassStepService(formula, dim, self._opt_config, BiomassModelState.initial(formula, dim))
-            if remaining:
-                rebuilder.accumulate_shard(self._agg.merge_shards(remaining, f"rebuild:{formula}"))
-                rebuilt_state = rebuilder.commit_step(expected_formula_version=formula).new_state
-            else:
-                rebuilt_state = rebuilder.state
+            if target.status == "RETRACTED":
+                # Duplicate withdrawal of an already voided shard must not publish a
+                # new revision: the service adjudicates publication exactly once.
+                snapshot = self._store.latest_checkpoint_for_batch(f"rollback:{shard_id}")
+                formula = target.formula_version
+                return {
+                    "retracted_shard_id": shard_id, "retracted_shard_ids": [shard_id],
+                    "retracted_batch_id": target.batch_id, "status": "RETRACTED",
+                    "reason": target.retract_reason or reason, "formula_version": formula,
+                    "remaining_active_shards": len(self._store.list_active_shards(formula_version=formula)),
+                    "replayed_batch_count": None, "idempotent": True,
+                    "checkpoint": snapshot.to_dict() if snapshot is not None else None,
+                    "ledger_summary": self._store.ledger_summary(),
+                }
+            return self._retract_ledger_ids([shard_id], reason)
 
-            entry, snapshot = self._store.retract_shard(shard_id, reason, rebuilt_state, self._guard.policy.rule_version)
-            if self._stepper.state.formula_version == formula:
-                self._stepper.load_state(rebuilt_state)
-            return {
-                "retracted_shard_id": entry.shard_id, "status": entry.status, "reason": entry.retract_reason,
-                "remaining_active_shards": len(remaining), "checkpoint": snapshot.to_dict() if snapshot else None,
-            }
+    def retract_batch(self, batch_id: str, reason: str) -> dict[str, Any]:
+        """Void every ACTIVE tower shard belonging to one submitted tank-batch atomically."""
+        with self._lock:
+            active_entries = [entry for entry in self._store.list_active_shards() if entry.batch_id == batch_id]
+            if not active_entries:
+                raise KeyError(f"Unknown or fully retracted batch_id: {batch_id}")
+            return self._retract_ledger_ids(
+                [entry.shard_id for entry in active_entries], reason, publication_batch_id=batch_id
+            )
+
+    def _retract_ledger_ids(
+        self, shard_ids: Sequence[str], reason: str, publication_batch_id: str | None = None
+    ) -> dict[str, Any]:
+        """Rebuild the affected recipe trajectory from the surviving ledger and publish."""
+        ids = tuple(dict.fromkeys(str(sid) for sid in shard_ids))
+        formula: str | None = None
+        for sid in ids:
+            entry = self._store.get_shard(sid)
+            if entry is None:
+                raise KeyError(f"Unknown shard_id: {sid}")
+            if entry.status != "ACTIVE":
+                raise ValueError(f"Shard {sid} is not ACTIVE (status={entry.status})")
+            if formula is None:
+                formula = entry.formula_version
+            elif entry.formula_version != formula:
+                raise ValueError("Cannot retract shards from different formula versions in one publication")
+        assert formula is not None
+
+        # Rebuild from exactly the ledger rows that remain valid after this withdrawal,
+        # replaying batches in their original commit order with one step per batch.
+        rebuilt_state, replayed_batches = self._rebuild_formula_state(formula, exclude_shard_id=ids)
+
+        entries, snapshot = self._store.retract_ledger_shards(
+            ids, reason, rebuilt_state=rebuilt_state,
+            guard_rule_version=self._guard.policy.rule_version,
+            publication_batch_id=publication_batch_id,
+        )
+
+        # Only the recipe currently live in this process may replace the live stepper.
+        # Withdrawing an old recipe's shard leaves the current recipe's own weights untouched.
+        if self._stepper.state.formula_version == formula:
+            self._stepper.load_state(rebuilt_state)
+
+        remaining = self._store.list_active_shards(formula_version=formula)
+        primary = entries[0]
+        return {
+            "retracted_shard_id": primary.shard_id,
+            "retracted_shard_ids": [entry.shard_id for entry in entries],
+            "retracted_batch_id": publication_batch_id or primary.batch_id,
+            "status": primary.status,
+            "reason": primary.retract_reason or reason,
+            "formula_version": formula,
+            "remaining_active_shards": len(remaining),
+            "replayed_batch_count": replayed_batches,
+            "idempotent": False,
+            "checkpoint": snapshot.to_dict() if snapshot is not None else None,
+            "ledger_summary": self._store.ledger_summary(),
+        }
 
     def update_guard_rules(self, patch: Mapping[str, Any]) -> dict[str, Any]:
         with self._lock:

@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from decimal import Decimal
 import json
 from pathlib import Path
 import sqlite3
 import threading
-from typing import Sequence
+from typing import Any, Sequence
 
 from citric_mycel_acc.aerator_agg.contracts import TowerMomentShard
 from citric_mycel_acc.biomass_step.contracts import BiomassModelState
@@ -22,6 +23,12 @@ from citric_mycel_acc.spores_guard.contracts import GuardSummary
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+# Checkpoints produced by a retraction publication carry this batch_id prefix;
+# genuine per-batch alignment checkpoints never do.
+ROLLBACK_BATCH_PREFIX = "rollback:"
+ROLLBACK_CHECKPOINT_SUFFIX = "-rb"
 
 
 SCHEMA_SQL = (
@@ -150,6 +157,29 @@ class FermentStoreService:
             row = self._conn.execute(sql + "ORDER BY optimistic_rev DESC LIMIT 1", params).fetchone()
             return None if row is None else self._row_to_checkpoint(row)
 
+    def latest_alignment_checkpoint(self) -> CheckpointSnapshot | None:
+        """Return the newest checkpoint produced by a real batch alignment (not a retraction rollback).
+
+        The formula version of this checkpoint is the service's current/active recipe generation:
+        retracting an old recipe's shard publishes a rollback checkpoint for that old formula and
+        must not move the active recipe pointer on process restart.
+        """
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM checkpoint_snapshots WHERE batch_id NOT LIKE ? "
+                "ORDER BY optimistic_rev DESC LIMIT 1",
+                (ROLLBACK_BATCH_PREFIX + "%",),
+            ).fetchone()
+            return None if row is None else self._row_to_checkpoint(row)
+
+    def latest_checkpoint_for_batch(self, batch_id: str) -> CheckpointSnapshot | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM checkpoint_snapshots WHERE batch_id = ? ORDER BY optimistic_rev DESC LIMIT 1",
+                (batch_id,),
+            ).fetchone()
+            return None if row is None else self._row_to_checkpoint(row)
+
     def list_checkpoints(self, limit: int = 20) -> list[CheckpointSnapshot]:
         with self._lock:
             rows = self._conn.execute("SELECT * FROM checkpoint_snapshots ORDER BY optimistic_rev DESC LIMIT ?", (int(limit),)).fetchall()
@@ -164,6 +194,94 @@ class FermentStoreService:
                 params = (formula_version,)
             rows = self._conn.execute(sql + "ORDER BY shard_id ASC", params).fetchall()
             return [self._row_to_shard(r) for r in rows]
+
+    def list_active_shard_groups(
+        self, formula_version: str | None = None
+    ) -> list[tuple[str, list[ShardLedgerEntry]]]:
+        """Return ACTIVE ledger shards grouped by originating batch in original commit order.
+
+        Ordering follows the optimistic revision of the alignment checkpoint that registered each
+        batch (``rowid`` is the fallback for rows written outside the pipeline). All tower shards
+        of one batch stay in a single group so replay issues exactly one optimizer commit per
+        historical batch, matching the incremental ``align_batch`` trajectory.
+        """
+        with self._lock:
+            sql = (
+                "SELECT l.*, COALESCE((SELECT MIN(c.optimistic_rev) FROM checkpoint_snapshots c "
+                "WHERE c.batch_id = l.batch_id), l.rowid) AS batch_seq "
+                "FROM shard_ledger l WHERE l.status = 'ACTIVE' "
+            )
+            params: list[object] = []
+            if formula_version is not None:
+                sql += "AND l.formula_version = ? "
+                params.append(formula_version)
+            sql += "ORDER BY batch_seq ASC, l.rowid ASC"
+            rows = self._conn.execute(sql, tuple(params)).fetchall()
+
+        groups: dict[str, list[ShardLedgerEntry]] = {}
+        order: list[str] = []
+        for row in rows:
+            entry = self._row_to_shard(row)
+            if entry.batch_id not in groups:
+                groups[entry.batch_id] = []
+                order.append(entry.batch_id)
+            groups[entry.batch_id].append(entry)
+        return [(batch_id, groups[batch_id]) for batch_id in order]
+
+    def ledger_summary(self) -> dict[str, Any]:
+        """Accounting view of the ledger: only ACTIVE shards enter the new workshop ledger."""
+        with self._lock:
+            status_rows = self._conn.execute(
+                "SELECT status, formula_version, COUNT(*) AS shard_count, COALESCE(SUM(valid_count), 0) AS valid_count "
+                "FROM shard_ledger GROUP BY status, formula_version"
+            ).fetchall()
+            weight_rows = self._conn.execute(
+                "SELECT status, formula_version, total_weight FROM shard_ledger"
+            ).fetchall()
+
+        active_weight = Decimal(0)
+        retracted_weight = Decimal(0)
+        by_formula: dict[str, dict[str, Any]] = {}
+        for row in status_rows:
+            formula = str(row["formula_version"])
+            slot = by_formula.setdefault(
+                formula,
+                {"active_shards": 0, "retracted_shards": 0, "active_valid_samples": 0,
+                 "retracted_valid_samples": 0, "active_total_weight": "0", "retracted_total_weight": "0"},
+            )
+            if row["status"] == "ACTIVE":
+                slot["active_shards"] = int(row["shard_count"])
+                slot["active_valid_samples"] = int(row["valid_count"])
+            else:
+                slot["retracted_shards"] = int(row["shard_count"])
+                slot["retracted_valid_samples"] = int(row["valid_count"])
+        for row in weight_rows:
+            weight = Decimal(str(row["total_weight"]))
+            formula = str(row["formula_version"])
+            slot = by_formula.setdefault(
+                formula,
+                {"active_shards": 0, "retracted_shards": 0, "active_valid_samples": 0,
+                 "retracted_valid_samples": 0, "active_total_weight": "0", "retracted_total_weight": "0"},
+            )
+            if row["status"] == "ACTIVE":
+                active_weight += weight
+                slot["active_total_weight"] = str(Decimal(slot["active_total_weight"]) + weight)
+            else:
+                retracted_weight += weight
+                slot["retracted_total_weight"] = str(Decimal(slot["retracted_total_weight"]) + weight)
+        active_shards = sum(item["active_shards"] for item in by_formula.values())
+        retracted_shards = sum(item["retracted_shards"] for item in by_formula.values())
+        active_valid = sum(item["active_valid_samples"] for item in by_formula.values())
+        retracted_valid = sum(item["retracted_valid_samples"] for item in by_formula.values())
+        return {
+            "active_shards": active_shards,
+            "retracted_shards": retracted_shards,
+            "active_valid_samples": active_valid,
+            "retracted_valid_samples": retracted_valid,
+            "active_total_weight": str(active_weight),
+            "retracted_total_weight": str(retracted_weight),
+            "by_formula": by_formula,
+        }
 
     def get_shard(self, shard_id: str) -> ShardLedgerEntry | None:
         with self._lock:
@@ -237,29 +355,64 @@ class FermentStoreService:
         rebuilt_state: BiomassModelState | None = None,
         guard_rule_version: str = "guard-v1",
     ) -> tuple[ShardLedgerEntry, CheckpointSnapshot | None]:
+        entries, snapshot = self.retract_ledger_shards(
+            [shard_id], reason, rebuilt_state=rebuilt_state, guard_rule_version=guard_rule_version
+        )
+        return entries[0], snapshot
+
+    def retract_ledger_shards(
+        self,
+        shard_ids: Sequence[str],
+        reason: str,
+        rebuilt_state: BiomassModelState | None = None,
+        guard_rule_version: str = "guard-v1",
+        publication_batch_id: str | None = None,
+        note: str | None = None,
+    ) -> tuple[tuple[ShardLedgerEntry, ...], CheckpointSnapshot | None]:
+        """Atomically mark one or more ledger shards RETRACTED and publish one rollback checkpoint.
+
+        The ledger status flip and the checkpoint insert share a single ``BEGIN IMMEDIATE``
+        transaction, so readers never observe a ledger whose valid set differs from the set
+        embedded in the published checkpoint.
+        """
+        ids = tuple(dict.fromkeys(str(sid) for sid in shard_ids))
+        if not ids:
+            raise ValueError("retract_ledger_shards requires at least one shard_id")
         now = _utc_now()
+        placeholders = ",".join("?" for _ in ids)
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE;")
             try:
-                if self._conn.execute("SELECT 1 FROM shard_ledger WHERE shard_id = ?", (shard_id,)).fetchone() is None:
-                    raise KeyError(f"Shard not found in ledger: {shard_id}")
+                found_rows = self._conn.execute(
+                    f"SELECT shard_id FROM shard_ledger WHERE shard_id IN ({placeholders})", ids
+                ).fetchall()
+                found_ids = {str(r["shard_id"]) for r in found_rows}
+                missing = [sid for sid in ids if sid not in found_ids]
+                if missing:
+                    raise KeyError(f"Shard not found in ledger: {missing[0]}")
                 self._conn.execute(
-                    "UPDATE shard_ledger SET status = 'RETRACTED', retract_reason = ?, updated_at = ? WHERE shard_id = ?",
-                    (reason, now, shard_id),
+                    f"UPDATE shard_ledger SET status = 'RETRACTED', retract_reason = ?, updated_at = ? "
+                    f"WHERE shard_id IN ({placeholders})",
+                    (reason, now, *ids),
                 )
-                updated_entry = self._row_to_shard(
-                    self._conn.execute("SELECT * FROM shard_ledger WHERE shard_id = ?", (shard_id,)).fetchone()
-                )
+                updated_rows = self._conn.execute(
+                    f"SELECT * FROM shard_ledger WHERE shard_id IN ({placeholders}) ORDER BY shard_id ASC", ids
+                ).fetchall()
+                updated_entries = tuple(self._row_to_shard(row) for row in updated_rows)
+
                 rollback_snapshot: CheckpointSnapshot | None = None
                 if rebuilt_state is not None:
                     rev_row = self._conn.execute("SELECT COALESCE(MAX(optimistic_rev), 0) AS rev FROM checkpoint_snapshots").fetchone()
                     new_rev = (int(rev_row["rev"]) if rev_row else 0) + 1
+                    ckpt_batch_id = publication_batch_id or f"{ROLLBACK_BATCH_PREFIX}{ids[0]}"
+                    ckpt_note = note or f"retracted {','.join(ids)}: {reason}"
                     rollback_snapshot = self._insert_checkpoint_tx(
-                        new_rev, f"ckpt-{rebuilt_state.formula_version}-r{new_rev:04d}-rb", f"rollback:{shard_id}",
-                        rebuilt_state, guard_rule_version, f"retracted {shard_id}: {reason}", now,
+                        new_rev, f"ckpt-{rebuilt_state.formula_version}-r{new_rev:04d}{ROLLBACK_CHECKPOINT_SUFFIX}",
+                        ckpt_batch_id,
+                        rebuilt_state, guard_rule_version, ckpt_note, now,
                     )
                 self._conn.execute("COMMIT;")
-                return updated_entry, rollback_snapshot
+                return updated_entries, rollback_snapshot
             except Exception:
                 self._safe_rollback()
                 raise

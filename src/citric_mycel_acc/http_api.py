@@ -186,14 +186,21 @@ class CitricRequestHandler(BaseHTTPRequestHandler):
 
     def _handle_retract(self, body: dict[str, Any]) -> None:
         shard_id = body.get("shard_id")
-        if not shard_id:
-            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Field 'shard_id' is required"})
+        batch_id = body.get("batch_id")
+        if not shard_id and not batch_id:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Field 'shard_id' (or 'batch_id') is required"})
             return
         reason = str(body.get("reason") or "manual retraction")
         try:
-            result = self.server.pipeline.retract_shard(str(shard_id), reason=reason)
+            if shard_id:
+                result = self.server.pipeline.retract_shard(str(shard_id), reason=reason)
+            else:
+                result = self.server.pipeline.retract_batch(str(batch_id), reason=reason)
         except KeyError as exc:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+            return
+        except ValueError as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             return
         self._send_json(HTTPStatus.OK, result)
 
